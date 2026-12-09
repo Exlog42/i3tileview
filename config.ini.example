@@ -1,0 +1,37 @@
+# i3tileview configuration
+# Placed at ~/.config/i3tileview/config.ini
+
+[appearance]
+# Restrained dark graphite palette aligned with i3 (#4C7899) & Polybar (#262626)
+backdrop = #101216E0
+header_bg = #17191DF2
+card_bg = #1D2025
+card_bg_focused = #21262E
+tile_bg = #17191E
+border = #32363F
+border_focused = #4C7899
+accent_hover = #8ABEB7
+accent_urgent = #F0C674
+accent_danger = #A54242
+badge_active_bg = #285577
+text_primary = #E6E8EA
+text_secondary = #9AA1A8
+text_muted = #6B737D
+
+font_family = LXGW WenKai
+mono_font_family = monospace
+
+# Crisp 0px corners match i3/picom/polybar; set 2-6 if you prefer subtle rounding
+corner_radius = 0
+
+[layout]
+# "topology" (exact i3 split layout per workspace) or "grid" (uniform window grid)
+default_mode = topology
+
+[capture]
+# Max pixel dimension (width or height) for cached window thumbnails
+thumb_max_size = 512
+# Background periodic capture interval in seconds (while overlay is closed)
+refresh_interval_sec = 3
+# Enable live XComposite window thumbnails (false falls back to icon+title cards)
+enable_thumbnails = true
