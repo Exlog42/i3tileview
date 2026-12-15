@@ -97,6 +97,7 @@ void test_i3_snapshot_parsing_and_subdivision() {
                      {"nodes", json::array({
                          {
                              {"type", "workspace"}, {"name", "1"}, {"num", 1},
+                             {"focus", json::array({102, 101})},
                              {"rect", {{"x", 0}, {"y", 0}, {"width", 1920}, {"height", 1170}}},
                              {"nodes", json::array({
                                  // Left half: single tiled terminal
@@ -141,6 +142,7 @@ void test_i3_snapshot_parsing_and_subdivision() {
                      {"nodes", json::array({
                          {
                              {"type", "workspace"}, {"name", "3"}, {"num", 3},
+                             {"focus", json::array({201})},
                              {"rect", {{"x", 1920}, {"y", 0}, {"width", 1440}, {"height", 2560}}},
                              {"nodes", json::array({
                                  // Stacked container with 2 windows
@@ -176,34 +178,47 @@ void test_i3_snapshot_parsing_and_subdivision() {
     // Workspace 1: 3 tiled (1 + 2 subdivided tabs) + 1 floating (excluded 8888)
     const auto& ws1 = snap.workspaces[0];
     assert(ws1.num == 1);
+    assert(ws1.focused_con_id == 103);
     assert(ws1.tiled_windows.size() == 3);
     assert(ws1.floating_windows.size() == 1);
     assert(ws1.floating_windows[0].sticky);
 
-    // Tabbed subdivision should split right half [0.5..1.0] horizontally into [0.5..0.75] and [0.75..1.0]
+    // Tabbed group keeps true right-half container bounds [0.5..1.0] and groups tabs by container id
     assert(approx(ws1.tiled_windows[0].norm_rect.x, 0.0));
     assert(approx(ws1.tiled_windows[0].norm_rect.w, 0.5));
+    assert(ws1.tiled_windows[0].group_id == 0);
     assert(ws1.tiled_windows[0].actually_visible == true);
     assert(ws1.tiled_windows[1].container_kind == i3tv::ContainerKind::Tabbed);
-    assert(approx(ws1.tiled_windows[1].norm_rect.x, 0.5));
-    assert(approx(ws1.tiled_windows[1].norm_rect.w, 0.25));
+    assert(ws1.tiled_windows[1].group_id == 102);
+    assert(ws1.tiled_windows[1].parent_con_id == 102);
+    assert(ws1.tiled_windows[1].group_index == 0);
+    assert(ws1.tiled_windows[1].group_size == 2);
+    assert(ws1.tiled_windows[1].group_active == true);
+    assert(approx(ws1.tiled_windows[1].group_norm_rect.x, 0.5));
+    assert(approx(ws1.tiled_windows[1].group_norm_rect.w, 0.5));
     assert(ws1.tiled_windows[1].actually_visible == true);   // active tab 103
     assert(ws1.tiled_windows[2].container_kind == i3tv::ContainerKind::Tabbed);
-    assert(approx(ws1.tiled_windows[2].norm_rect.x, 0.75));
-    assert(approx(ws1.tiled_windows[2].norm_rect.w, 0.25));
+    assert(ws1.tiled_windows[2].group_id == 102);
+    assert(ws1.tiled_windows[2].group_index == 1);
+    assert(ws1.tiled_windows[2].group_active == false);
+    assert(approx(ws1.tiled_windows[2].group_norm_rect.x, 0.5));
+    assert(approx(ws1.tiled_windows[2].group_norm_rect.w, 0.5));
     assert(ws1.tiled_windows[2].actually_visible == false);  // occluded tab 104
 
-    // Workspace 3: stacked container split vertically into [0..0.5] and [0.5..1.0]
+    // Workspace 3: stacked container groups both windows under container 201
     const auto& ws3 = snap.workspaces[1];
     assert(ws3.num == 3);
+    assert(ws3.focused_con_id == 202);
     assert(ws3.tiled_windows.size() == 2);
     assert(ws3.tiled_windows[0].container_kind == i3tv::ContainerKind::Stacked);
-    assert(approx(ws3.tiled_windows[0].norm_rect.y, 0.0));
-    assert(approx(ws3.tiled_windows[0].norm_rect.h, 0.5));
-    assert(ws3.tiled_windows[0].actually_visible == true);   // active stack 202
-    assert(approx(ws3.tiled_windows[1].norm_rect.y, 0.5));
-    assert(approx(ws3.tiled_windows[1].norm_rect.h, 0.5));
-    assert(ws3.tiled_windows[1].actually_visible == false);  // occluded stack 203
+    assert(ws3.tiled_windows[0].group_id == 201);
+    assert(ws3.tiled_windows[0].group_index == 0);
+    assert(ws3.tiled_windows[0].group_active == true);   // active stack 202
+    assert(ws3.tiled_windows[0].actually_visible == true);
+    assert(ws3.tiled_windows[1].group_id == 201);
+    assert(ws3.tiled_windows[1].group_index == 1);
+    assert(ws3.tiled_windows[1].group_active == false);  // occluded stack 203
+    assert(ws3.tiled_windows[1].actually_visible == false);
     assert(snap.scratchpad_windows[0].actually_visible == false);
 
     // Total window count: 3 + 1 + 2 + 1 scratchpad = 7
@@ -219,6 +234,12 @@ void test_i3_snapshot_parsing_and_subdivision() {
     auto topo = i3tv::compute_layout(snap, i3tv::ViewMode::Topology, 1920, 1200, 144.0);
     assert(approx(topo.ui_scale, 1.5));
     assert(topo.workspaces.size() == 2);
+    assert(topo.workspaces[0].groups.size() == 1);
+    assert(topo.workspaces[0].groups[0].kind == i3tv::ContainerKind::Tabbed);
+    assert(topo.workspaces[0].groups[0].tab_tiles.size() == 2);
+    assert(topo.workspaces[1].groups.size() == 1);
+    assert(topo.workspaces[1].groups[0].kind == i3tv::ContainerKind::Stacked);
+    assert(topo.workspaces[1].groups[0].tab_tiles.size() == 2);
     assert(topo.scratchpad_chips.size() == 1);
     assert(topo.all_tiles.size() == 7);
 
@@ -228,6 +249,18 @@ void test_i3_snapshot_parsing_and_subdivision() {
     double hy = first_tile.rect.y + first_tile.rect.h * 0.5;
     const i3tv::TileBox* hit = i3tv::hit_test_tile(topo, hx, hy, 0.0);
     assert(hit && hit->win.con_id == first_tile.win.con_id);
+
+    // Hit-test tab pill and container group preview area
+    const auto& grp = topo.workspaces[0].groups[0];
+    const auto& second_tab = grp.tab_tiles[1];
+    const i3tv::TileBox* tab_hit = i3tv::hit_test_tile(
+        topo, second_tab.rect.x + second_tab.rect.w * 0.5,
+        second_tab.rect.y + second_tab.rect.h * 0.5, 0.0);
+    assert(tab_hit && tab_hit->is_tab_item && tab_hit->win.con_id == 104);
+    const i3tv::ContainerGroupBox* grp_hit = i3tv::hit_test_container_group(
+        topo, grp.preview_rect.x + grp.preview_rect.w * 0.5,
+        grp.preview_rect.y + grp.preview_rect.h * 0.5, 0.0);
+    assert(grp_hit && grp_hit->group_id == 102);
 
     // Hit-test close button
     double cx = first_tile.close_btn_rect.x + first_tile.close_btn_rect.w * 0.5;

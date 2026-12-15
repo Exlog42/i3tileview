@@ -18,6 +18,17 @@ struct TileBox {
     Rect rect;            // Screen-space (adjusted by scroll_y when hit-testing/drawing)
     Rect close_btn_rect;  // Top-right close button inside rect
     bool is_scratchpad_chip = false;
+    bool is_tab_item = false;
+};
+
+struct ContainerGroupBox {
+    int64_t group_id = 0;
+    ContainerKind kind = ContainerKind::Tabbed;
+    Rect bounds;
+    Rect tab_bar_rect;
+    Rect preview_rect;
+    Rect preview_close_btn_rect;
+    std::vector<TileBox> tab_tiles;
 };
 
 struct WorkspaceBox {
@@ -26,6 +37,7 @@ struct WorkspaceBox {
     Rect header_rect;
     Rect canvas_rect;
     std::vector<TileBox> tiles;
+    std::vector<ContainerGroupBox> groups;
 };
 
 struct LayoutResult {
@@ -59,6 +71,10 @@ LayoutResult compute_layout(const DesktopSnapshot& snap,
 
 // Hit-testing helpers take viewport pointer coordinates (px, py) and current scroll_y.
 const TileBox* hit_test_tile(const LayoutResult& layout, double px, double py, double scroll_y);
+const ContainerGroupBox* hit_test_container_group(const LayoutResult& layout,
+                                                  double px,
+                                                  double py,
+                                                  double scroll_y);
 bool hit_test_close_btn(const TileBox& tile, double px, double py, double scroll_y);
 const WorkspaceBox* hit_test_workspace(const LayoutResult& layout,
                                        double px,

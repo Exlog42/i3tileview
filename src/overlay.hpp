@@ -95,7 +95,8 @@ private:
     void position_window_relative(int64_t drag_id,
                                   int64_t target_id,
                                   const std::string& ws_name,
-                                  DropEdge edge);
+                                  DropEdge edge,
+                                  bool reorder_tab);
     void execute_menu_action(const MenuItemHit& item);
     void focus_window_and_hide(WindowInfo win);
     void switch_workspace_and_hide(std::string ws_name);

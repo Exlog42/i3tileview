@@ -41,8 +41,14 @@ struct WindowInfo {
     bool in_scratchpad = false;
     bool actually_visible = false;
     ContainerKind container_kind = ContainerKind::Normal;
+    int64_t group_id = 0;
+    int64_t parent_con_id = 0;
+    int group_index = 0;
+    int group_size = 1;
+    bool group_active = true;
     Rect raw_rect;
     Rect norm_rect;
+    Rect group_norm_rect;
 };
 
 struct WorkspaceInfo {
@@ -52,6 +58,7 @@ struct WorkspaceInfo {
     bool focused = false;
     bool visible = false;
     bool urgent = false;
+    int64_t focused_con_id = 0;
     Rect rect;
     std::vector<WindowInfo> tiled_windows;
     std::vector<WindowInfo> floating_windows;

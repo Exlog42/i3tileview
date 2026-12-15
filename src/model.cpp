@@ -66,6 +66,27 @@ bool is_excluded_window(const nlohmann::json& node, uint32_t exclude_xid) {
     return false;
 }
 
+struct GroupMeta {
+    int64_t group_id = 0;
+    int64_t parent_con_id = 0;
+    ContainerKind kind = ContainerKind::Normal;
+    int index = 0;
+    int size = 1;
+    bool active = true;
+    Rect container_rect{};
+};
+
+Rect normalize_rect(const Rect& r, const Rect& ws_rect) {
+    if (ws_rect.w <= 1.0 || ws_rect.h <= 1.0) {
+        return {0.0, 0.0, 1.0, 1.0};
+    }
+    double nx = std::clamp((r.x - ws_rect.x) / ws_rect.w, 0.0, 1.0);
+    double ny = std::clamp((r.y - ws_rect.y) / ws_rect.h, 0.0, 1.0);
+    double nw = std::clamp(r.w / ws_rect.w, 0.01, 1.0 - nx);
+    double nh = std::clamp(r.h / ws_rect.h, 0.01, 1.0 - ny);
+    return {nx, ny, nw, nh};
+}
+
 WindowInfo make_window_info(const nlohmann::json& node,
                             const std::string& ws_name,
                             int ws_num,
@@ -73,7 +94,7 @@ WindowInfo make_window_info(const nlohmann::json& node,
                             bool is_floating,
                             bool is_scratchpad,
                             bool is_actually_visible,
-                            ContainerKind kind,
+                            const GroupMeta& group,
                             const Rect& effective_rect,
                             const Rect& ws_rect) {
     WindowInfo w;
@@ -102,22 +123,18 @@ WindowInfo make_window_info(const nlohmann::json& node,
     w.fullscreen = json_i32(node, "fullscreen_mode", 0) != 0;
     w.in_scratchpad = is_scratchpad;
     w.actually_visible = is_actually_visible;
-    w.container_kind = kind;
+    w.container_kind = group.kind;
+    w.group_id = group.group_id;
+    w.parent_con_id = group.parent_con_id;
+    w.group_index = group.index;
+    w.group_size = group.size;
+    w.group_active = group.active;
     w.raw_rect = effective_rect;
-
-    if (ws_rect.w > 1.0 && ws_rect.h > 1.0) {
-        double nx = (effective_rect.x - ws_rect.x) / ws_rect.w;
-        double ny = (effective_rect.y - ws_rect.y) / ws_rect.h;
-        double nw = effective_rect.w / ws_rect.w;
-        double nh = effective_rect.h / ws_rect.h;
-
-        nx = std::clamp(nx, 0.0, 1.0);
-        ny = std::clamp(ny, 0.0, 1.0);
-        nw = std::clamp(nw, 0.01, 1.0 - nx);
-        nh = std::clamp(nh, 0.01, 1.0 - ny);
-        w.norm_rect = {nx, ny, nw, nh};
+    w.norm_rect = normalize_rect(effective_rect, ws_rect);
+    if (group.group_id != 0 && group.container_rect.w > 1.0 && group.container_rect.h > 1.0) {
+        w.group_norm_rect = normalize_rect(group.container_rect, ws_rect);
     } else {
-        w.norm_rect = {0.0, 0.0, 1.0, 1.0};
+        w.group_norm_rect = w.norm_rect;
     }
     return w;
 }
@@ -132,7 +149,7 @@ int64_t get_top_focus_id(const nlohmann::json& node) {
 
 void collect_tiled_nodes(const nlohmann::json& node,
                          const WorkspaceInfo& ws,
-                         ContainerKind inherited_kind,
+                         const GroupMeta& group,
                          bool is_exposed,
                          bool has_forced_rect,
                          const Rect& forced_rect,
@@ -140,10 +157,11 @@ void collect_tiled_nodes(const nlohmann::json& node,
                          std::vector<WindowInfo>& out);
 
 // Distribute `container_rect` across `node["nodes"]` according to `layout` and `percent`.
-// Used for tabbed/stacked subdivision and for hidden workspaces where i3 skips rendering rects.
+// Tabbed/stacked containers pass their full container bounds to each tab and attach GroupMeta,
+// while hidden workspaces synthesize clean split rects from `layout` + `percent`.
 void collect_container_children(const nlohmann::json& node,
                                 const WorkspaceInfo& ws,
-                                ContainerKind inherited_kind,
+                                const GroupMeta& group,
                                 bool is_exposed,
                                 bool has_forced_rect,
                                 const Rect& container_rect,
@@ -163,9 +181,14 @@ void collect_container_children(const nlohmann::json& node,
         base = (node_rect.w > 1.0 && node_rect.h > 1.0) ? node_rect : ws.rect;
     }
 
-    if ((layout == "tabbed" || layout == "stacked") && n > 1) {
-        ContainerKind child_kind =
-            (layout == "tabbed") ? ContainerKind::Tabbed : ContainerKind::Stacked;
+    if (layout == "tabbed" || layout == "stacked") {
+        GroupMeta child_group;
+        child_group.group_id = json_i64(node, "id", 0);
+        child_group.parent_con_id = child_group.group_id;
+        child_group.kind = (layout == "tabbed") ? ContainerKind::Tabbed : ContainerKind::Stacked;
+        child_group.size = static_cast<int>(n);
+        child_group.container_rect = base;
+
         int64_t top_id = get_top_focus_id(node);
         bool matched_top = false;
         if (top_id != 0) {
@@ -177,25 +200,21 @@ void collect_container_children(const nlohmann::json& node,
             }
         }
         for (size_t i = 0; i < n; ++i) {
-            Rect slice = base;
-            if (layout == "tabbed") {
-                double sw = base.w / static_cast<double>(n);
-                slice.x = base.x + static_cast<double>(i) * sw;
-                slice.w = sw;
-            } else {
-                double sh = base.h / static_cast<double>(n);
-                slice.y = base.y + static_cast<double>(i) * sh;
-                slice.h = sh;
-            }
-            bool child_exposed = is_exposed &&
-                (matched_top ? (json_i64(children[i], "id", 0) == top_id) : (i == 0));
-            collect_tiled_nodes(children[i], ws, child_kind, child_exposed, true, slice, exclude_xid, out);
+            child_group.index = static_cast<int>(i);
+            child_group.active =
+                matched_top ? (json_i64(children[i], "id", 0) == top_id) : (i == 0);
+            bool child_exposed = is_exposed && child_group.active;
+            collect_tiled_nodes(children[i], ws, child_group, child_exposed,
+                                true, base, exclude_xid, out);
         }
         return;
     }
 
     // Hidden workspaces in i3 retain stale child rects until focused/rendered; synthesize
     // clean slices from container layout + child percent weights whenever !ws.visible.
+    GroupMeta child_meta = group;
+    child_meta.parent_con_id = json_i64(node, "id", 0);
+
     if (!ws.visible || (has_forced_rect && (node_rect.w <= 1.0 || node_rect.h <= 1.0))) {
         std::vector<double> weights(n, 0.0);
         double sum = 0.0;
@@ -223,7 +242,7 @@ void collect_container_children(const nlohmann::json& node,
                 slice.w = base.w * frac;
                 cursor += slice.w;
             }
-            collect_tiled_nodes(children[i], ws, inherited_kind, is_exposed, true, slice, exclude_xid, out);
+            collect_tiled_nodes(children[i], ws, child_meta, is_exposed, true, slice, exclude_xid, out);
         }
         return;
     }
@@ -239,16 +258,16 @@ void collect_container_children(const nlohmann::json& node,
             mapped.y = base.y + ((cr.y - node_rect.y) / node_rect.h) * base.h;
             mapped.w = (cr.w / node_rect.w) * base.w;
             mapped.h = (cr.h / node_rect.h) * base.h;
-            collect_tiled_nodes(child, ws, inherited_kind, is_exposed, true, mapped, exclude_xid, out);
+            collect_tiled_nodes(child, ws, child_meta, is_exposed, true, mapped, exclude_xid, out);
         } else {
-            collect_tiled_nodes(child, ws, inherited_kind, is_exposed, false, Rect{}, exclude_xid, out);
+            collect_tiled_nodes(child, ws, child_meta, is_exposed, false, Rect{}, exclude_xid, out);
         }
     }
 }
 
 void collect_tiled_nodes(const nlohmann::json& node,
                          const WorkspaceInfo& ws,
-                         ContainerKind inherited_kind,
+                         const GroupMeta& group,
                          bool is_exposed,
                          bool has_forced_rect,
                          const Rect& forced_rect,
@@ -266,7 +285,7 @@ void collect_tiled_nodes(const nlohmann::json& node,
     if (win_id != 0 && !has_children) {
         if (!is_excluded_window(node, exclude_xid)) {
             out.push_back(make_window_info(node, ws.name, ws.num, ws.output,
-                                           false, false, is_exposed, inherited_kind,
+                                           false, false, is_exposed, group,
                                            effective_rect, ws.rect));
         }
         return;
@@ -276,7 +295,7 @@ void collect_tiled_nodes(const nlohmann::json& node,
         return;
     }
 
-    collect_container_children(node, ws, inherited_kind, is_exposed, has_forced_rect,
+    collect_container_children(node, ws, group, is_exposed, has_forced_rect,
                                effective_rect, exclude_xid, out);
 }
 
@@ -299,7 +318,7 @@ void collect_floating_windows(const nlohmann::json& floating_nodes,
                 Rect r = parse_rect(fnode.value("rect", nlohmann::json::object()));
                 out.push_back(make_window_info(fnode, ws_name, ws_num, output_name,
                                                true, is_scratchpad, is_actually_visible,
-                                               ContainerKind::Normal, r, ws_rect));
+                                               GroupMeta{}, r, ws_rect));
             }
         }
         if (fnode.contains("nodes") && fnode["nodes"].is_array()) {
@@ -309,7 +328,7 @@ void collect_floating_windows(const nlohmann::json& floating_nodes,
                     Rect r = parse_rect(inner.value("rect", nlohmann::json::object()));
                     out.push_back(make_window_info(inner, ws_name, ws_num, output_name,
                                                    true, is_scratchpad, is_actually_visible,
-                                                   ContainerKind::Normal, r, ws_rect));
+                                                   GroupMeta{}, r, ws_rect));
                 } else if (inner.contains("nodes")) {
                     collect_floating_windows(inner["nodes"], ws_name, ws_num, output_name,
                                              is_scratchpad, is_actually_visible, ws_rect,
@@ -511,8 +530,39 @@ DesktopSnapshot parse_i3_snapshot(const nlohmann::json& tree,
             }
         }
 
-        collect_container_children(wj, ws, ContainerKind::Normal, ws.visible, false,
+        collect_container_children(wj, ws, GroupMeta{}, ws.visible, false,
                                    ws.rect, exclude_xid, ws.tiled_windows);
+        // Walk workspace focus chain to find the leaf tiled window where new windows would open
+        {
+            const nlohmann::json* cur = &wj;
+            for (int depth = 0; depth < 32 && cur && cur->is_object(); ++depth) {
+                uint32_t win_id = json_u32(*cur, "window", 0u);
+                const auto ch_it = cur->find("nodes");
+                bool has_ch = (ch_it != cur->end() && ch_it->is_array() && !ch_it->empty());
+                if (win_id != 0 && !has_ch) {
+                    if (!is_excluded_window(*cur, exclude_xid)) {
+                        ws.focused_con_id = json_i64(*cur, "id", 0);
+                    }
+                    break;
+                }
+                if (!has_ch) break;
+                int64_t top = get_top_focus_id(*cur);
+                const nlohmann::json* next = nullptr;
+                if (top != 0) {
+                    for (const auto& ch : *ch_it) {
+                        if (json_i64(ch, "id", 0) == top) {
+                            next = &ch;
+                            break;
+                        }
+                    }
+                }
+                if (!next) next = &((*ch_it)[0]);
+                cur = next;
+            }
+            if (ws.focused_con_id == 0 && !ws.tiled_windows.empty()) {
+                ws.focused_con_id = ws.tiled_windows.back().con_id;
+            }
+        }
         if (wj.contains("floating_nodes")) {
             collect_floating_windows(wj["floating_nodes"], ws.name, ws.num, ws.output,
                                      false, ws.visible, ws.rect, exclude_xid,

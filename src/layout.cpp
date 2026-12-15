@@ -63,6 +63,113 @@ TileBox make_tile_box(const WindowInfo& win, const Rect& r, double s, bool is_ch
     return tb;
 }
 
+TileBox make_tab_tile_box(const WindowInfo& win, const Rect& r, double s) {
+    TileBox tb;
+    tb.win = win;
+    tb.rect = r;
+    tb.is_tab_item = true;
+    if (r.w >= 54.0 * s && r.h >= 14.0 * s) {
+        double btn = std::clamp(13.0 * s, 10.0, r.h - 4.0 * s);
+        double pad = 4.0 * s;
+        tb.close_btn_rect = {
+            r.x + r.w - btn - pad,
+            r.y + (r.h - btn) * 0.5,
+            btn,
+            btn,
+        };
+    }
+    return tb;
+}
+
+void layout_tiled_area(const std::vector<WindowInfo>& tiled_windows,
+                       const Rect& tiled_area,
+                       double tile_gap,
+                       double s,
+                       WorkspaceBox& wb) {
+    std::vector<int64_t> group_order;
+    std::vector<std::vector<WindowInfo>> group_buckets;
+
+    for (const auto& w : tiled_windows) {
+        bool is_grouped = (w.group_id != 0) &&
+                          (w.container_kind == ContainerKind::Tabbed ||
+                           w.container_kind == ContainerKind::Stacked);
+        if (!is_grouped) {
+            Rect tr{
+                tiled_area.x + w.norm_rect.x * tiled_area.w + tile_gap,
+                tiled_area.y + w.norm_rect.y * tiled_area.h + tile_gap,
+                std::max(18.0 * s, w.norm_rect.w * tiled_area.w - tile_gap * 2.0),
+                std::max(18.0 * s, w.norm_rect.h * tiled_area.h - tile_gap * 2.0),
+            };
+            wb.tiles.push_back(make_tile_box(w, tr, s));
+            continue;
+        }
+
+        size_t idx = group_order.size();
+        for (size_t i = 0; i < group_order.size(); ++i) {
+            if (group_order[i] == w.group_id) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == group_order.size()) {
+            group_order.push_back(w.group_id);
+            group_buckets.emplace_back();
+        }
+        group_buckets[idx].push_back(w);
+    }
+
+    for (size_t gi = 0; gi < group_buckets.size(); ++gi) {
+        const auto& wins = group_buckets[gi];
+        if (wins.empty()) continue;
+
+        const Rect& gn = wins[0].group_norm_rect;
+        Rect gb{
+            tiled_area.x + gn.x * tiled_area.w + tile_gap,
+            tiled_area.y + gn.y * tiled_area.h + tile_gap,
+            std::max(36.0 * s, gn.w * tiled_area.w - tile_gap * 2.0),
+            std::max(36.0 * s, gn.h * tiled_area.h - tile_gap * 2.0),
+        };
+
+        ContainerGroupBox grp;
+        grp.group_id = group_order[gi];
+        grp.kind = wins[0].container_kind;
+        grp.bounds = gb;
+
+        int k = static_cast<int>(wins.size());
+        if (grp.kind == ContainerKind::Tabbed) {
+            double tab_h = std::clamp(24.0 * s, 18.0 * s, gb.h * 0.28);
+            grp.tab_bar_rect = {gb.x, gb.y, gb.w, tab_h};
+            grp.preview_rect = {gb.x, gb.y + tab_h, gb.w, std::max(18.0 * s, gb.h - tab_h)};
+            double tw = gb.w / static_cast<double>(std::max(1, k));
+            for (int i = 0; i < k; ++i) {
+                Rect tr{gb.x + i * tw, gb.y, tw, tab_h};
+                grp.tab_tiles.push_back(make_tab_tile_box(wins[static_cast<size_t>(i)], tr, s));
+            }
+        } else {
+            double row_h = std::clamp(19.0 * s, 13.0 * s, (gb.h * 0.48) / std::max(1, k));
+            double bar_h = row_h * static_cast<double>(k);
+            grp.tab_bar_rect = {gb.x, gb.y, gb.w, bar_h};
+            grp.preview_rect = {gb.x, gb.y + bar_h, gb.w, std::max(18.0 * s, gb.h - bar_h)};
+            for (int i = 0; i < k; ++i) {
+                Rect tr{gb.x, gb.y + i * row_h, gb.w, row_h};
+                grp.tab_tiles.push_back(make_tab_tile_box(wins[static_cast<size_t>(i)], tr, s));
+            }
+        }
+
+        double pbtn = std::clamp(20.0 * s, 14.0,
+                                 std::min(grp.preview_rect.w, grp.preview_rect.h) * 0.45);
+        double ppad = 4.0 * s;
+        grp.preview_close_btn_rect = {
+            grp.preview_rect.x + grp.preview_rect.w - pbtn - ppad,
+            grp.preview_rect.y + ppad,
+            pbtn,
+            pbtn,
+        };
+
+        wb.groups.push_back(std::move(grp));
+    }
+}
+
 void layout_floating_grid(const std::vector<WindowInfo>& wins,
                           const Rect& area,
                           double gap,
@@ -283,27 +390,17 @@ LayoutResult compute_layout(const DesktopSnapshot& snap,
                 bool has_float = !ws.floating_windows.empty();
 
                 if (has_tiled && !has_float) {
-                    for (const auto& w : ws.tiled_windows) {
-                        Rect tr{
-                            wb.canvas_rect.x + w.norm_rect.x * wb.canvas_rect.w + tile_gap,
-                            wb.canvas_rect.y + w.norm_rect.y * wb.canvas_rect.h + tile_gap,
-                            std::max(18.0 * s, w.norm_rect.w * wb.canvas_rect.w - tile_gap * 2.0),
-                            std::max(18.0 * s, w.norm_rect.h * wb.canvas_rect.h - tile_gap * 2.0),
-                        };
-                        wb.tiles.push_back(make_tile_box(w, tr, s));
-                    }
+                    layout_tiled_area(ws.tiled_windows, wb.canvas_rect, tile_gap, s, wb);
                 } else if (has_tiled && has_float) {
                     double float_h = std::clamp(wb.canvas_rect.h * 0.26, 38.0 * s, 96.0 * s);
                     double tiled_h = std::max(40.0, wb.canvas_rect.h - float_h - tile_gap);
-                    for (const auto& w : ws.tiled_windows) {
-                        Rect tr{
-                            wb.canvas_rect.x + w.norm_rect.x * wb.canvas_rect.w + tile_gap,
-                            wb.canvas_rect.y + w.norm_rect.y * tiled_h + tile_gap,
-                            std::max(18.0 * s, w.norm_rect.w * wb.canvas_rect.w - tile_gap * 2.0),
-                            std::max(18.0 * s, w.norm_rect.h * tiled_h - tile_gap * 2.0),
-                        };
-                        wb.tiles.push_back(make_tile_box(w, tr, s));
-                    }
+                    Rect tiled_area{
+                        wb.canvas_rect.x,
+                        wb.canvas_rect.y,
+                        wb.canvas_rect.w,
+                        tiled_h,
+                    };
+                    layout_tiled_area(ws.tiled_windows, tiled_area, tile_gap, s, wb);
                     Rect float_area{
                         wb.canvas_rect.x,
                         wb.canvas_rect.y + tiled_h + tile_gap,
@@ -400,6 +497,11 @@ LayoutResult compute_layout(const DesktopSnapshot& snap,
         for (const auto& tb : wb.tiles) {
             res.all_tiles.push_back(&tb);
         }
+        for (const auto& grp : wb.groups) {
+            for (const auto& tab : grp.tab_tiles) {
+                res.all_tiles.push_back(&tab);
+            }
+        }
     }
     for (const auto& chip : res.scratchpad_chips) {
         res.all_tiles.push_back(&chip);
@@ -426,6 +528,31 @@ const TileBox* hit_test_tile(const LayoutResult& layout, double px, double py, d
         for (auto tit = wit->tiles.rbegin(); tit != wit->tiles.rend(); ++tit) {
             if (tit->rect.contains(px, cy)) {
                 return &(*tit);
+            }
+        }
+        for (auto git = wit->groups.rbegin(); git != wit->groups.rend(); ++git) {
+            for (auto tit = git->tab_tiles.rbegin(); tit != git->tab_tiles.rend(); ++tit) {
+                if (tit->rect.contains(px, cy)) {
+                    return &(*tit);
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+const ContainerGroupBox* hit_test_container_group(const LayoutResult& layout,
+                                                  double px,
+                                                  double py,
+                                                  double scroll_y) {
+    if (!layout.viewport_rect.contains(px, py)) {
+        return nullptr;
+    }
+    double cy = py + scroll_y;
+    for (auto wit = layout.workspaces.rbegin(); wit != layout.workspaces.rend(); ++wit) {
+        for (auto git = wit->groups.rbegin(); git != wit->groups.rend(); ++git) {
+            if (git->bounds.contains(px, cy)) {
+                return &(*git);
             }
         }
     }

@@ -543,6 +543,9 @@ void OverviewApp::move_selection_spatial(int dx, int dy) {
 
     if (best) {
         state_.selected_con_id = best->win.con_id;
+        if (best->win.group_id != 0) {
+            state_.preview_tab_by_group[best->win.group_id] = best->win.con_id;
+        }
         if (!best->is_scratchpad_chip) {
             double top = best->rect.y - layout_.viewport_rect.y - 16.0;
             double bot = best->rect.y + best->rect.h -
@@ -680,45 +683,79 @@ void OverviewApp::update_hover(double px, double py) {
     }
 
     int64_t prev_con = state_.hovered_con_id;
+    int64_t prev_tab = state_.hovered_tab_con_id;
+    int64_t prev_group = state_.hovered_group_id;
     bool prev_close = state_.hovered_close;
+    bool prev_pclose = state_.hovered_preview_close;
     std::string prev_ws = state_.hovered_ws_name;
     bool prev_nw = state_.hovered_new_ws;
     bool prev_sp = state_.hovered_scratchpad;
     bool prev_mt = state_.hovered_mode_topology;
     bool prev_mg = state_.hovered_mode_grid;
+    auto prev_map = state_.preview_tab_by_group;
 
     state_.hovered_con_id = 0;
+    state_.hovered_tab_con_id = 0;
+    state_.hovered_group_id = 0;
     state_.hovered_close = false;
+    state_.hovered_preview_close = false;
     state_.hovered_ws_name.clear();
     state_.hovered_new_ws = layout_.new_ws_zone_rect.contains(px, py);
     state_.hovered_scratchpad = false;
     state_.hovered_mode_topology = layout_.mode_topology_rect.contains(px, py);
     state_.hovered_mode_grid = layout_.mode_grid_rect.contains(px, py);
 
+    const ContainerGroupBox* grp = hit_test_container_group(layout_, px, py, state_.scroll_y);
+    for (auto it = state_.preview_tab_by_group.begin(); it != state_.preview_tab_by_group.end();) {
+        if (!grp || it->first != grp->group_id) {
+            it = state_.preview_tab_by_group.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     if (const TileBox* tb = hit_test_tile(layout_, px, py, state_.scroll_y)) {
         state_.hovered_con_id = tb->win.con_id;
-        state_.hovered_close = !tb->is_scratchpad_chip &&
-                               hit_test_close_btn(*tb, px, py, state_.scroll_y);
+        if (tb->is_tab_item) {
+            state_.hovered_tab_con_id = tb->win.con_id;
+            state_.hovered_group_id = tb->win.group_id;
+            state_.hovered_close = (tb->close_btn_rect.w > 0.0) &&
+                                   hit_test_close_btn(*tb, px, py, state_.scroll_y);
+            state_.preview_tab_by_group[tb->win.group_id] = tb->win.con_id;
+        } else {
+            state_.hovered_close = !tb->is_scratchpad_chip &&
+                                   hit_test_close_btn(*tb, px, py, state_.scroll_y);
+        }
+    } else if (grp) {
+        state_.hovered_group_id = grp->group_id;
+        if (const TileBox* disp = resolve_group_displayed_tab(*grp, state_)) {
+            state_.hovered_con_id = disp->win.con_id;
+        }
+        Rect pcb = grp->preview_close_btn_rect;
+        pcb.y -= state_.scroll_y;
+        state_.hovered_preview_close = pcb.contains(px, py);
     } else if (layout_.scratchpad_zone_rect.contains(px, py)) {
         state_.hovered_scratchpad = true;
     } else if (const WorkspaceBox* wb = hit_test_workspace_header(layout_, px, py, state_.scroll_y)) {
         state_.hovered_ws_name = wb->ws.name;
     }
 
-    if (prev_con != state_.hovered_con_id || prev_close != state_.hovered_close ||
-        prev_ws != state_.hovered_ws_name || prev_nw != state_.hovered_new_ws ||
-        prev_sp != state_.hovered_scratchpad || prev_mt != state_.hovered_mode_topology ||
-        prev_mg != state_.hovered_mode_grid) {
+    if (prev_con != state_.hovered_con_id || prev_tab != state_.hovered_tab_con_id ||
+        prev_group != state_.hovered_group_id || prev_close != state_.hovered_close ||
+        prev_pclose != state_.hovered_preview_close || prev_ws != state_.hovered_ws_name ||
+        prev_nw != state_.hovered_new_ws || prev_sp != state_.hovered_scratchpad ||
+        prev_mt != state_.hovered_mode_topology || prev_mg != state_.hovered_mode_grid ||
+        prev_map != state_.preview_tab_by_group) {
         queue_redraw();
     }
 }
 
 namespace {
-DropEdge compute_drop_edge(const TileBox& tb, double px, double py, double scroll_y) {
-    double ry = tb.is_scratchpad_chip ? tb.rect.y : (tb.rect.y - scroll_y);
-    double ux = std::clamp((px - tb.rect.x) / std::max(1.0, tb.rect.w), 0.0, 1.0);
-    double uy = std::clamp((py - ry) / std::max(1.0, tb.rect.h), 0.0, 1.0);
-    if (tb.rect.h > tb.rect.w * 1.2) {
+DropEdge compute_drop_edge_rect(const Rect& rect, double px, double py, double scroll_y, bool apply_scroll = true) {
+    double ry = apply_scroll ? (rect.y - scroll_y) : rect.y;
+    double ux = std::clamp((px - rect.x) / std::max(1.0, rect.w), 0.0, 1.0);
+    double uy = std::clamp((py - ry) / std::max(1.0, rect.h), 0.0, 1.0);
+    if (rect.h > rect.w * 1.2) {
         if (uy < 0.35) return DropEdge::Top;
         if (uy > 0.65) return DropEdge::Bottom;
         return (ux < 0.5) ? DropEdge::Left : DropEdge::Right;
@@ -726,6 +763,42 @@ DropEdge compute_drop_edge(const TileBox& tb, double px, double py, double scrol
     if (uy < 0.20) return DropEdge::Top;
     if (uy > 0.80) return DropEdge::Bottom;
     return (ux < 0.5) ? DropEdge::Left : DropEdge::Right;
+}
+
+const ContainerGroupBox* find_group_in_ws(const WorkspaceBox& wb, int64_t group_id) {
+    for (const auto& grp : wb.groups) {
+        if (grp.group_id == group_id) return &grp;
+    }
+    return nullptr;
+}
+
+const TileBox* pick_group_insert_target(const ContainerGroupBox& grp, const TileBox* disp) {
+    // Prefer a direct leaf child of grp so `move container to mark` joins grp itself
+    // instead of descending into a 1-child split wrapper inside grp.
+    if (disp && disp->win.parent_con_id == grp.group_id) return disp;
+    for (const auto& tb : grp.tab_tiles) {
+        if (tb.win.group_active && tb.win.parent_con_id == grp.group_id) return &tb;
+    }
+    for (const auto& tb : grp.tab_tiles) {
+        if (tb.win.parent_con_id == grp.group_id) return &tb;
+    }
+    return disp;
+}
+
+DropEdge compute_group_or_edge_drop(const ContainerGroupBox& grp,
+                                    double px,
+                                    double py,
+                                    double scroll_y) {
+    double prev_top = grp.preview_rect.y - scroll_y;
+    if (py < prev_top) {
+        return DropEdge::IntoGroup;
+    }
+    double ux = std::clamp((px - grp.preview_rect.x) / std::max(1.0, grp.preview_rect.w), 0.0, 1.0);
+    double uy = std::clamp((py - prev_top) / std::max(1.0, grp.preview_rect.h), 0.0, 1.0);
+    if (ux >= 0.18 && ux <= 0.82 && uy >= 0.18 && uy <= 0.82) {
+        return DropEdge::IntoGroup;
+    }
+    return compute_drop_edge_rect(grp.preview_rect, px, py, scroll_y);
 }
 }  // namespace
 
@@ -735,6 +808,8 @@ void OverviewApp::update_drag(double px, double py) {
     state_.drop_kind = DropKind::Idle;
     state_.drop_ws_name.clear();
     state_.drop_target_con_id = 0;
+    state_.drop_group_id = 0;
+    state_.drop_reorder_tab = false;
     state_.drop_edge = DropEdge::Unset;
 
     if (layout_.scratchpad_zone_rect.contains(px, py)) {
@@ -755,37 +830,119 @@ void OverviewApp::update_drag(double px, double py) {
 
     if (mode_ == ViewMode::Topology) {
         if (const WorkspaceBox* wb = hit_test_workspace(layout_, px, py, state_.scroll_y)) {
-            if (wb->tiles.empty()) {
+            if (wb->tiles.empty() && wb->groups.empty()) {
                 if (wb->ws.name != state_.drag_win.workspace_name) {
                     state_.drop_kind = DropKind::MoveWorkspace;
                     state_.drop_ws_name = wb->ws.name;
                 }
             } else if (const TileBox* target = hit_test_tile(layout_, px, py, state_.scroll_y)) {
-                if (!target->is_scratchpad_chip && target->win.con_id != state_.drag_win.con_id) {
+                if (target->is_tab_item) {
+                    if (target->win.group_id != 0 &&
+                        target->win.group_id == state_.drag_win.group_id) {
+                        if (target->win.con_id != state_.drag_win.con_id && !drag_is_float) {
+                            state_.drop_kind = DropKind::MoveWorkspace;
+                            state_.drop_ws_name = wb->ws.name;
+                            state_.drop_target_con_id = target->win.con_id;
+                            state_.drop_group_id = target->win.group_id;
+                            state_.drop_reorder_tab = true;
+                            double ry = target->rect.y - state_.scroll_y;
+                            if (target->win.container_kind == ContainerKind::Stacked) {
+                                double uy = (py - ry) / std::max(1.0, target->rect.h);
+                                state_.drop_edge = (uy < 0.5) ? DropEdge::Top : DropEdge::Bottom;
+                            } else {
+                                double ux = (px - target->rect.x) / std::max(1.0, target->rect.w);
+                                state_.drop_edge = (ux < 0.5) ? DropEdge::Left : DropEdge::Right;
+                            }
+                        }
+                    } else if (const ContainerGroupBox* grp =
+                                   find_group_in_ws(*wb, target->win.group_id)) {
+                        const TileBox* ins = pick_group_insert_target(*grp, target);
+                        state_.drop_kind = DropKind::MoveWorkspace;
+                        state_.drop_ws_name = wb->ws.name;
+                        if (!drag_is_float && ins) {
+                            state_.drop_group_id = grp->group_id;
+                            state_.drop_target_con_id = ins->win.con_id;
+                            state_.drop_edge = DropEdge::IntoGroup;
+                        }
+                    }
+                } else if (!target->is_scratchpad_chip && target->win.con_id != state_.drag_win.con_id) {
                     state_.drop_kind = DropKind::MoveWorkspace;
                     state_.drop_ws_name = wb->ws.name;
                     if (!drag_is_float && !target->win.floating) {
                         state_.drop_target_con_id = target->win.con_id;
-                        state_.drop_edge = compute_drop_edge(*target, px, py, state_.scroll_y);
+                        state_.drop_edge =
+                            compute_drop_edge_rect(target->rect, px, py, state_.scroll_y);
+                    }
+                }
+            } else if (const ContainerGroupBox* grp =
+                           hit_test_container_group(layout_, px, py, state_.scroll_y)) {
+                if (state_.drag_win.group_id == grp->group_id && grp->group_id != 0) {
+                    // Dragging a tab over its own preview area cancels cleanly
+                } else {
+                    const TileBox* disp = resolve_group_displayed_tab(*grp, state_);
+                    state_.drop_kind = DropKind::MoveWorkspace;
+                    state_.drop_ws_name = wb->ws.name;
+                    if (!drag_is_float && disp) {
+                        DropEdge ge = compute_group_or_edge_drop(*grp, px, py, state_.scroll_y);
+                        state_.drop_group_id = grp->group_id;
+                        state_.drop_edge = ge;
+                        if (ge == DropEdge::IntoGroup) {
+                            const TileBox* ins = pick_group_insert_target(*grp, disp);
+                            state_.drop_target_con_id = ins ? ins->win.con_id : disp->win.con_id;
+                        } else {
+                            state_.drop_target_con_id = disp->win.con_id;
+                        }
                     }
                 }
             } else if (wb->ws.name != state_.drag_win.workspace_name) {
                 state_.drop_kind = DropKind::MoveWorkspace;
                 state_.drop_ws_name = wb->ws.name;
                 if (!drag_is_float) {
-                    bool prefer_left = (px < wb->canvas_rect.x + wb->canvas_rect.w * 0.5);
-                    const TileBox* edge_tile = nullptr;
-                    for (const auto& tb : wb->tiles) {
-                        if (tb.win.floating) continue;
-                        if (!edge_tile ||
-                            (prefer_left ? (tb.rect.x < edge_tile->rect.x)
-                                         : (tb.rect.x + tb.rect.w > edge_tile->rect.x + edge_tile->rect.w))) {
-                            edge_tile = &tb;
+                    int64_t fcon = wb->ws.focused_con_id;
+                    int64_t join_con = 0;
+                    int64_t join_grp = 0;
+                    if (fcon != 0) {
+                        for (const auto& grp : wb->groups) {
+                            for (const auto& tb : grp.tab_tiles) {
+                                if (tb.win.con_id == fcon) {
+                                    const TileBox* ins = pick_group_insert_target(grp, &tb);
+                                    join_con = ins ? ins->win.con_id : tb.win.con_id;
+                                    join_grp = grp.group_id;
+                                    break;
+                                }
+                            }
+                            if (join_con != 0) break;
+                        }
+                        if (join_con == 0) {
+                            for (const auto& tb : wb->tiles) {
+                                if (!tb.win.floating && tb.win.con_id == fcon) {
+                                    join_con = tb.win.con_id;
+                                    break;
+                                }
+                            }
                         }
                     }
-                    if (edge_tile) {
-                        state_.drop_target_con_id = edge_tile->win.con_id;
-                        state_.drop_edge = prefer_left ? DropEdge::Left : DropEdge::Right;
+                    if (join_con == 0 && !wb->groups.empty()) {
+                        const auto& grp = wb->groups.front();
+                        const TileBox* disp = resolve_group_displayed_tab(grp, state_);
+                        const TileBox* ins = pick_group_insert_target(grp, disp);
+                        if (ins) {
+                            join_con = ins->win.con_id;
+                            join_grp = grp.group_id;
+                        }
+                    }
+                    if (join_con == 0) {
+                        for (const auto& tb : wb->tiles) {
+                            if (!tb.win.floating) {
+                                join_con = tb.win.con_id;
+                                break;
+                            }
+                        }
+                    }
+                    if (join_con != 0) {
+                        state_.drop_target_con_id = join_con;
+                        state_.drop_group_id = join_grp;
+                        state_.drop_edge = DropEdge::IntoGroup;
                     }
                 }
             }
@@ -795,8 +952,33 @@ void OverviewApp::update_drag(double px, double py) {
             if (!drag_is_float && !target->win.floating) {
                 state_.drop_kind = DropKind::MoveWorkspace;
                 state_.drop_ws_name = target->win.workspace_name;
-                state_.drop_target_con_id = target->win.con_id;
-                state_.drop_edge = compute_drop_edge(*target, px, py, state_.scroll_y);
+                bool is_group_tile = (target->win.container_kind == ContainerKind::Tabbed ||
+                                      target->win.container_kind == ContainerKind::Stacked) &&
+                                     target->win.group_id != 0;
+                double rx = std::clamp((px - target->rect.x) / std::max(1.0, target->rect.w), 0.0, 1.0);
+                double ry = std::clamp((py - (target->rect.y - state_.scroll_y)) / std::max(1.0, target->rect.h),
+                                       0.0, 1.0);
+                if (is_group_tile && rx >= 0.18 && rx <= 0.82 && ry >= 0.18 && ry <= 0.82) {
+                    int64_t join_con = target->win.con_id;
+                    if (target->win.parent_con_id != target->win.group_id) {
+                        for (const auto& ws : snap_.workspaces) {
+                            if (ws.name != target->win.workspace_name) continue;
+                            for (const auto& w : ws.tiled_windows) {
+                                if (w.group_id == target->win.group_id &&
+                                    w.parent_con_id == target->win.group_id) {
+                                    join_con = w.con_id;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    state_.drop_target_con_id = join_con;
+                    state_.drop_group_id = target->win.group_id;
+                    state_.drop_edge = DropEdge::IntoGroup;
+                } else {
+                    state_.drop_target_con_id = target->win.con_id;
+                    state_.drop_edge = compute_drop_edge_rect(target->rect, px, py, state_.scroll_y);
+                }
             } else if (target->win.workspace_name != state_.drag_win.workspace_name) {
                 state_.drop_kind = DropKind::MoveWorkspace;
                 state_.drop_ws_name = target->win.workspace_name;
@@ -810,7 +992,8 @@ void OverviewApp::update_drag(double px, double py) {
 void OverviewApp::position_window_relative(int64_t drag_id,
                                            int64_t target_id,
                                            const std::string& ws_name,
-                                           DropEdge edge) {
+                                           DropEdge edge,
+                                           bool reorder_tab) {
     if (drag_id == 0 || target_id == 0 || edge == DropEdge::Unset) return;
 
     auto find_in_ws = [&](const DesktopSnapshot& s, int64_t cid) -> const WindowInfo* {
@@ -823,9 +1006,51 @@ void OverviewApp::position_window_relative(int64_t drag_id,
         return nullptr;
     };
 
+    if (reorder_tab) {
+        int prev_idx = -1;
+        for (int step = 0; step < 12; ++step) {
+            DesktopSnapshot cur;
+            if (!i3_.fetch_snapshot(cur, own_xid_)) break;
+            const WindowInfo* d = find_in_ws(cur, drag_id);
+            const WindowInfo* t = find_in_ws(cur, target_id);
+            if (!d || !t || d->group_id == 0 || d->group_id != t->group_id) break;
+            if (prev_idx >= 0 && d->group_index == prev_idx) break;
+            prev_idx = d->group_index;
+
+            bool stacked = (d->container_kind == ContainerKind::Stacked);
+            bool want_before = (edge == DropEdge::Left || edge == DropEdge::Top);
+            std::string dir;
+            if (want_before) {
+                if (d->group_index > t->group_index) {
+                    dir = stacked ? "up" : "left";
+                } else if (t->group_index - d->group_index > 1) {
+                    dir = stacked ? "down" : "right";
+                }
+            } else {
+                if (d->group_index < t->group_index) {
+                    dir = stacked ? "down" : "right";
+                } else if (d->group_index - t->group_index > 1) {
+                    dir = stacked ? "up" : "left";
+                }
+            }
+            if (dir.empty()) break;
+
+            char cmd[160];
+            std::snprintf(cmd, sizeof(cmd), "[con_id=%lld] move %s",
+                          static_cast<long long>(drag_id), dir.c_str());
+            std::string err;
+            bool ok = i3_.run_command(cmd, &err);
+            log_msg("drag_tab_step %d '%s' -> %s (%s)", step, cmd, ok ? "ok" : "FAIL", err.c_str());
+            if (!ok) break;
+        }
+        return;
+    }
+
     std::string prev_dir;
     Rect prev_rect{};
-    bool has_prev_rect = false;
+    int64_t prev_group_id = -1;
+    int prev_group_index = -1;
+    bool has_prev_state = false;
 
     for (int step = 0; step < 8; ++step) {
         DesktopSnapshot cur;
@@ -834,7 +1059,9 @@ void OverviewApp::position_window_relative(int64_t drag_id,
         const WindowInfo* t = find_in_ws(cur, target_id);
         if (!d || !t) break;
 
-        if (has_prev_rect) {
+        if (has_prev_state &&
+            d->group_id == prev_group_id &&
+            d->group_index == prev_group_index) {
             double diff = std::abs(d->norm_rect.x - prev_rect.x) +
                           std::abs(d->norm_rect.y - prev_rect.y) +
                           std::abs(d->norm_rect.w - prev_rect.w) +
@@ -842,7 +1069,9 @@ void OverviewApp::position_window_relative(int64_t drag_id,
             if (diff < 0.002) break;
         }
         prev_rect = d->norm_rect;
-        has_prev_rect = true;
+        prev_group_id = d->group_id;
+        prev_group_index = d->group_index;
+        has_prev_state = true;
 
         double dcx = d->norm_rect.x + d->norm_rect.w * 0.5;
         double dcy = d->norm_rect.y + d->norm_rect.h * 0.5;
@@ -943,27 +1172,55 @@ void OverviewApp::finish_drag() {
     DropKind kind = state_.drop_kind;
     std::string dst_ws = state_.drop_ws_name;
     int64_t target_id = state_.drop_target_con_id;
+    bool reorder_tab = state_.drop_reorder_tab;
     DropEdge edge = state_.drop_edge;
 
     state_.dragging = false;
     state_.drop_kind = DropKind::Idle;
     state_.drop_ws_name.clear();
     state_.drop_target_con_id = 0;
+    state_.drop_group_id = 0;
+    state_.drop_reorder_tab = false;
     state_.drop_edge = DropEdge::Unset;
 
     if (kind == DropKind::MoveWorkspace && !dst_ws.empty()) {
-        if (dst_ws != src_ws) {
-            std::string ws_esc = escape_i3_arg(dst_ws);
+        if (!drag_is_float && !drag_fullscreen && target_id > 0 && target_id != drag_id &&
+            edge == DropEdge::IntoGroup) {
             std::snprintf(cmd, sizeof(cmd),
-                          "[con_id=%lld] move container to --no-auto-back-and-forth workspace \"%s\"",
-                          static_cast<long long>(drag_id), ws_esc.c_str());
+                          "[con_id=%lld] mark --add __i3tv_drop; "
+                          "[con_id=%lld] move container to mark __i3tv_drop; "
+                          "[con_mark=\"^__i3tv_drop$\"] unmark __i3tv_drop",
+                          static_cast<long long>(target_id),
+                          static_cast<long long>(drag_id));
             ran = i3_.run_command(cmd, &err);
-            log_msg("drag_move '%s' -> %s (%s)", cmd, ran ? "ok" : "FAIL", err.c_str());
+            log_msg("drag_into_group '%s' -> %s (%s)", cmd, ran ? "ok" : "FAIL", err.c_str());
+            if (!ran) {
+                i3_.run_command("[con_mark=\"^__i3tv_drop$\"] unmark __i3tv_drop");
+                if (dst_ws != src_ws) {
+                    std::string ws_esc = escape_i3_arg(dst_ws);
+                    std::snprintf(cmd, sizeof(cmd),
+                                  "[con_id=%lld] move container to --no-auto-back-and-forth workspace \"%s\"",
+                                  static_cast<long long>(drag_id), ws_esc.c_str());
+                    ran = i3_.run_command(cmd, &err);
+                    log_msg("drag_into_group_fallback '%s' -> %s (%s)",
+                            cmd, ran ? "ok" : "FAIL", err.c_str());
+                }
+            }
         } else {
-            ran = true;
-        }
-        if (ran && !drag_is_float && !drag_fullscreen && target_id != 0 && edge != DropEdge::Unset) {
-            position_window_relative(drag_id, target_id, dst_ws, edge);
+            if (dst_ws != src_ws) {
+                std::string ws_esc = escape_i3_arg(dst_ws);
+                std::snprintf(cmd, sizeof(cmd),
+                              "[con_id=%lld] move container to --no-auto-back-and-forth workspace \"%s\"",
+                              static_cast<long long>(drag_id), ws_esc.c_str());
+                ran = i3_.run_command(cmd, &err);
+                log_msg("drag_move '%s' -> %s (%s)", cmd, ran ? "ok" : "FAIL", err.c_str());
+            } else {
+                ran = true;
+            }
+            if (ran && !drag_is_float && !drag_fullscreen && target_id != 0 &&
+                edge != DropEdge::Unset && edge != DropEdge::IntoGroup) {
+                position_window_relative(drag_id, target_id, dst_ws, edge, reorder_tab);
+            }
         }
     } else if (kind == DropKind::MoveScratchpad) {
         std::snprintf(cmd, sizeof(cmd), "[con_id=%lld] move scratchpad",
@@ -1102,12 +1359,21 @@ gboolean OverviewApp::on_button_press(GtkWidget* /*widget*/, GdkEventButton* ev,
     }
 
     const TileBox* tile = hit_test_tile(self->layout_, px, py, self->state_.scroll_y);
-    log_msg("button_press btn=%u at (%.1f, %.1f) hit_tile=%lld",
-            ev->button, px, py, tile ? static_cast<long long>(tile->win.con_id) : 0LL);
+    const ContainerGroupBox* grp =
+        hit_test_container_group(self->layout_, px, py, self->state_.scroll_y);
+    const TileBox* preview_disp =
+        (!tile && grp) ? resolve_group_displayed_tab(*grp, self->state_) : nullptr;
+
+    log_msg("button_press btn=%u at (%.1f, %.1f) hit_tile=%lld hit_group=%lld",
+            ev->button, px, py,
+            tile ? static_cast<long long>(tile->win.con_id)
+                 : (preview_disp ? static_cast<long long>(preview_disp->win.con_id) : 0LL),
+            grp ? static_cast<long long>(grp->group_id) : 0LL);
 
     if (ev->button == 1) {
         if (tile) {
             if (!tile->is_scratchpad_chip &&
+                tile->close_btn_rect.w > 0.0 &&
                 hit_test_close_btn(*tile, px, py, self->state_.scroll_y)) {
                 char cmd[128];
                 std::snprintf(cmd, sizeof(cmd), "[con_id=%lld] kill",
@@ -1121,11 +1387,37 @@ gboolean OverviewApp::on_button_press(GtkWidget* /*widget*/, GdkEventButton* ev,
             self->press_x_ = px;
             self->press_y_ = py;
             self->pressed_win_ = tile->win;
-            self->pressed_win_rect_ = tile->rect;
-            if (!tile->is_scratchpad_chip) {
+            if (tile->is_tab_item && grp) {
+                self->pressed_win_rect_ = grp->preview_rect;
                 self->pressed_win_rect_.y -= self->state_.scroll_y;
+            } else {
+                self->pressed_win_rect_ = tile->rect;
+                if (!tile->is_scratchpad_chip) {
+                    self->pressed_win_rect_.y -= self->state_.scroll_y;
+                }
             }
             self->pressed_in_chip_ = tile->is_scratchpad_chip;
+            return TRUE;
+        }
+        if (grp && preview_disp) {
+            Rect pcb = grp->preview_close_btn_rect;
+            pcb.y -= self->state_.scroll_y;
+            if (pcb.contains(px, py)) {
+                char cmd[128];
+                std::snprintf(cmd, sizeof(cmd), "[con_id=%lld] kill",
+                              static_cast<long long>(preview_disp->win.con_id));
+                self->i3_.run_command(cmd);
+                self->schedule_refresh(50);
+                self->schedule_live_capture();
+                return TRUE;
+            }
+            self->left_pressed_ = true;
+            self->press_x_ = px;
+            self->press_y_ = py;
+            self->pressed_win_ = preview_disp->win;
+            self->pressed_win_rect_ = grp->preview_rect;
+            self->pressed_win_rect_.y -= self->state_.scroll_y;
+            self->pressed_in_chip_ = false;
             return TRUE;
         }
 
@@ -1160,7 +1452,7 @@ gboolean OverviewApp::on_button_press(GtkWidget* /*widget*/, GdkEventButton* ev,
         // Clicking empty canvas inside a workspace switches to it; clicking backdrop dismisses
         if (const WorkspaceBox* wb =
                 hit_test_workspace(self->layout_, px, py, self->state_.scroll_y)) {
-            if (wb->tiles.empty()) {
+            if (wb->tiles.empty() && wb->groups.empty()) {
                 self->switch_workspace_and_hide(wb->ws.name);
                 return TRUE;
             }
@@ -1169,18 +1461,19 @@ gboolean OverviewApp::on_button_press(GtkWidget* /*widget*/, GdkEventButton* ev,
         return TRUE;
     }
 
-    if (ev->button == 2 && tile) {
+    const WindowInfo* target_win = tile ? &tile->win : (preview_disp ? &preview_disp->win : nullptr);
+    if (ev->button == 2 && target_win) {
         char cmd[128];
         std::snprintf(cmd, sizeof(cmd), "[con_id=%lld] kill",
-                      static_cast<long long>(tile->win.con_id));
+                      static_cast<long long>(target_win->con_id));
         self->i3_.run_command(cmd);
         self->schedule_refresh(50);
         self->schedule_live_capture();
         return TRUE;
     }
 
-    if (ev->button == 3 && tile) {
-        build_context_menu(self->state_.menu, self->snap_, tile->win, px, py,
+    if (ev->button == 3 && target_win) {
+        build_context_menu(self->state_.menu, self->snap_, *target_win, px, py,
                            self->layout_.width, self->layout_.height,
                            self->layout_.ui_scale);
         self->queue_redraw();

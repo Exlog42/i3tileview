@@ -186,51 +186,62 @@ std::string build_window_tags(const WindowInfo& w) {
     if (w.fullscreen) add("FS");
     if (w.floating && !w.in_scratchpad) add("FLT");
     if (w.sticky) add("PIN");
-    if (w.container_kind == ContainerKind::Tabbed) add("TAB");
-    else if (w.container_kind == ContainerKind::Stacked) add("STK");
+    if (w.container_kind == ContainerKind::Tabbed) {
+        if (w.group_size > 1) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "TAB %d/%d", w.group_index + 1, w.group_size);
+            add(buf);
+        } else {
+            add("TAB");
+        }
+    } else if (w.container_kind == ContainerKind::Stacked) {
+        if (w.group_size > 1) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "STK %d/%d", w.group_index + 1, w.group_size);
+            add(buf);
+        } else {
+            add("STK");
+        }
+    }
     return tags;
 }
 
-void draw_tile(cairo_t* cr,
-               const Config& cfg,
-               const TileBox& tb,
-               const LayoutResult& layout,
-               const RenderState& state,
-               WindowCaptureCache& cache,
-               double scroll_offset,
-               bool show_ws_badge) {
-    double s = layout.ui_scale;
-    const WindowInfo& w = tb.win;
-    Rect r = tb.rect;
-    r.y -= scroll_offset;
+void draw_close_button(cairo_t* cr,
+                       const Config& cfg,
+                       const Rect& cb,
+                       double s,
+                       bool hot,
+                       double alpha = 1.0) {
+    if (cb.w <= 1.0 || cb.h <= 1.0) return;
+    set_color(cr, hot ? cfg.accent_danger : Color{0.10, 0.11, 0.14, 0.88}, alpha);
+    path_rounded_rect(cr, cb.x, cb.y, cb.w, cb.h, std::min(cfg.corner_radius, 2.0));
+    cairo_fill(cr);
 
-    if (r.y + r.h < layout.viewport_rect.y - 4.0 ||
-        r.y > layout.viewport_rect.y + layout.viewport_rect.h + 4.0) {
-        return;
-    }
+    set_color(cr, hot ? cfg.accent_danger : cfg.border, alpha);
+    stroke_crisp_rect(cr, cb.x, cb.y, cb.w, cb.h, std::min(cfg.corner_radius, 2.0), 1.0);
 
-    bool match = matches_filter(w, state.filter_query);
-    double alpha = match ? 1.0 : 0.22;
-    if (state.dragging && state.drag_win.con_id == w.con_id) {
-        alpha *= 0.35;
-    }
+    set_color(cr, cfg.text_primary, alpha);
+    cairo_set_line_width(cr, std::max(1.2, 1.3 * s));
+    double m = cb.w * 0.30;
+    cairo_move_to(cr, cb.x + m, cb.y + m);
+    cairo_line_to(cr, cb.x + cb.w - m, cb.y + cb.h - m);
+    cairo_move_to(cr, cb.x + cb.w - m, cb.y + m);
+    cairo_line_to(cr, cb.x + m, cb.y + cb.h - m);
+    cairo_stroke(cr);
+}
 
-    bool is_hovered = (state.hovered_con_id == w.con_id && !state.dragging);
-    bool is_selected = (state.selected_con_id == w.con_id);
-    bool is_drop_target = (state.dragging && state.drop_kind == DropKind::MoveWorkspace &&
-                           state.drop_target_con_id == w.con_id &&
-                           state.drop_edge != DropEdge::Unset);
-    bool is_drop_grid_ws = (layout.mode == ViewMode::Grid && state.dragging &&
-                            state.drop_kind == DropKind::MoveWorkspace &&
-                            state.drop_ws_name == w.workspace_name && !is_drop_target);
-
-    cairo_save(cr);
-    path_rounded_rect(cr, r.x, r.y, r.w, r.h, cfg.corner_radius);
-    cairo_clip(cr);
-
+void draw_tile_surface_and_caption(cairo_t* cr,
+                                   const Config& cfg,
+                                   const WindowInfo& w,
+                                   const Rect& r,
+                                   double s,
+                                   double alpha,
+                                   bool show_ws_badge,
+                                   WindowCaptureCache& cache) {
     // Tile base background
     set_color(cr, cfg.tile_bg, alpha);
-    cairo_paint(cr);
+    cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+    cairo_fill(cr);
 
     // Reserve bottom caption bar height when tile is big enough
     bool compact = (r.h < 56.0 * s || r.w < 78.0 * s);
@@ -263,7 +274,6 @@ void draw_tile(cairo_t* cr,
             cairo_restore(cr);
         }
     } else if (!compact && thumb_h >= 24.0 * s) {
-        // Restrained fallback card when thumbnail is not yet cached or disabled
         double center_y = r.y + thumb_h * 0.5;
         if (icon) {
             int iw = cairo_image_surface_get_width(icon);
@@ -295,7 +305,6 @@ void draw_tile(cairo_t* cr,
     cairo_rectangle(cr, r.x, bar_y, r.w, bar_h);
     cairo_fill(cr);
 
-    // Subtle divider above caption strip
     if (thumb_h >= 12.0 * s) {
         set_color(cr, cfg.border, 0.55 * alpha);
         cairo_set_line_width(cr, 1.0);
@@ -308,7 +317,6 @@ void draw_tile(cairo_t* cr,
     double cur_x = r.x + 6.0 * s;
     double right_pad = 6.0 * s;
 
-    // Optional workspace pill (Grid mode)
     if (show_ws_badge && !w.workspace_name.empty()) {
         double pill_w = 20.0 * s;
         double pill_h = 15.0 * s;
@@ -321,7 +329,6 @@ void draw_tile(cairo_t* cr,
         cur_x += pill_w + 5.0 * s;
     }
 
-    // App icon in caption bar
     if (icon && r.w > 64.0 * s) {
         int iw = cairo_image_surface_get_width(icon);
         int ih = cairo_image_surface_get_height(icon);
@@ -339,59 +346,132 @@ void draw_tile(cairo_t* cr,
         }
     }
 
-    // Tags on right (FLT / PIN / TAB / STK)
     std::string tags = build_window_tags(w);
     double tags_w = 0.0;
     if (!tags.empty() && r.w > 110.0 * s) {
-        tags_w = std::min(58.0 * s, static_cast<double>(tags.size()) * 7.2 * s + 4.0 * s);
+        tags_w = std::min(68.0 * s, static_cast<double>(tags.size()) * 7.2 * s + 4.0 * s);
         draw_text(cr, tags, cfg.mono_font_family, 9.5 * s, false,
                   cfg.text_muted, r.x + r.w - right_pad - tags_w, bar_y,
                   tags_w, bar_h, AlignH::Right, alpha);
         right_pad += tags_w + 4.0 * s;
     }
 
-    // Window title
     double title_w = r.x + r.w - right_pad - cur_x;
     if (title_w > 12.0) {
         draw_text(cr, w.title, cfg.font_family, 11.0 * s, w.focused,
                   w.focused ? cfg.text_primary : cfg.text_secondary,
                   cur_x, bar_y, title_w, bar_h, AlignH::Left, alpha);
     }
+}
 
-    // Hover close button (top-right corner)
+void draw_drop_edge_tint(cairo_t* cr, const Config& cfg, const Rect& r, DropEdge edge) {
+    if (edge == DropEdge::IntoGroup) {
+        set_color(cr, cfg.accent_hover, 0.14);
+        cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+        cairo_fill(cr);
+        return;
+    }
+    set_color(cr, cfg.accent_hover, 0.24);
+    if (edge == DropEdge::Left) {
+        cairo_rectangle(cr, r.x, r.y, r.w * 0.45, r.h);
+    } else if (edge == DropEdge::Right) {
+        cairo_rectangle(cr, r.x + r.w * 0.55, r.y, r.w * 0.45, r.h);
+    } else if (edge == DropEdge::Top) {
+        cairo_rectangle(cr, r.x, r.y, r.w, r.h * 0.38);
+    } else if (edge == DropEdge::Bottom) {
+        cairo_rectangle(cr, r.x, r.y + r.h * 0.62, r.w, r.h * 0.38);
+    }
+    cairo_fill(cr);
+}
+
+void draw_plus_icon(cairo_t* cr, const Color& col, double cx, double cy, double arm, double lw) {
+    set_color(cr, col);
+    cairo_set_line_width(cr, lw);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, cx - arm, cy);
+    cairo_line_to(cr, cx + arm, cy);
+    cairo_move_to(cr, cx, cy - arm);
+    cairo_line_to(cr, cx, cy + arm);
+    cairo_stroke(cr);
+}
+
+void draw_drop_edge_bar(cairo_t* cr, const Config& cfg, const Rect& r, DropEdge edge, double s) {
+    if (edge == DropEdge::IntoGroup) {
+        double pw = std::min(r.w * 0.45, 26.0 * s);
+        double ph = std::min(r.h * 0.35, 18.0 * s);
+        if (pw >= 12.0 && ph >= 12.0) {
+            double px = r.x + (r.w - pw) * 0.5;
+            double py = r.y + 4.0 * s;
+            set_color(cr, cfg.accent_hover, 0.92);
+            path_rounded_rect(cr, px, py, pw, ph, ph * 0.35);
+            cairo_fill(cr);
+            draw_plus_icon(cr, Color{0.05, 0.06, 0.08, 1.0},
+                           px + pw * 0.5, py + ph * 0.5, 4.0 * s, std::max(1.6, 1.8 * s));
+        }
+        return;
+    }
+    double bw = std::max(3.0, 3.5 * s);
+    set_color(cr, cfg.accent_hover);
+    if (edge == DropEdge::Left) {
+        path_rounded_rect(cr, r.x - bw * 0.5, r.y + 3.0 * s, bw, r.h - 6.0 * s, bw * 0.5);
+    } else if (edge == DropEdge::Right) {
+        path_rounded_rect(cr, r.x + r.w - bw * 0.5, r.y + 3.0 * s, bw, r.h - 6.0 * s, bw * 0.5);
+    } else if (edge == DropEdge::Top) {
+        path_rounded_rect(cr, r.x + 3.0 * s, r.y - bw * 0.5, r.w - 6.0 * s, bw, bw * 0.5);
+    } else if (edge == DropEdge::Bottom) {
+        path_rounded_rect(cr, r.x + 3.0 * s, r.y + r.h - bw * 0.5, r.w - 6.0 * s, bw, bw * 0.5);
+    }
+    cairo_fill(cr);
+}
+
+void draw_tile(cairo_t* cr,
+               const Config& cfg,
+               const TileBox& tb,
+               const LayoutResult& layout,
+               const RenderState& state,
+               WindowCaptureCache& cache,
+               double scroll_offset,
+               bool show_ws_badge) {
+    double s = layout.ui_scale;
+    const WindowInfo& w = tb.win;
+    Rect r = tb.rect;
+    r.y -= scroll_offset;
+
+    if (r.y + r.h < layout.viewport_rect.y - 4.0 ||
+        r.y > layout.viewport_rect.y + layout.viewport_rect.h + 4.0) {
+        return;
+    }
+
+    bool match = matches_filter(w, state.filter_query);
+    double alpha = match ? 1.0 : 0.22;
+    if (state.dragging && state.drag_win.con_id == w.con_id) {
+        alpha *= 0.35;
+    }
+
+    bool is_hovered = (state.hovered_con_id == w.con_id && !state.dragging);
+    bool is_selected = (state.selected_con_id == w.con_id);
+    bool is_drop_target = (state.dragging && state.drop_kind == DropKind::MoveWorkspace &&
+                           !state.drop_reorder_tab &&
+                           state.drop_target_con_id == w.con_id &&
+                           state.drop_edge != DropEdge::Unset);
+    bool is_drop_grid_ws = (layout.mode == ViewMode::Grid && state.dragging &&
+                            state.drop_kind == DropKind::MoveWorkspace &&
+                            state.drop_ws_name == w.workspace_name && !is_drop_target);
+
+    cairo_save(cr);
+    path_rounded_rect(cr, r.x, r.y, r.w, r.h, cfg.corner_radius);
+    cairo_clip(cr);
+
+    draw_tile_surface_and_caption(cr, cfg, w, r, s, alpha, show_ws_badge, cache);
+
     if (is_hovered) {
         Rect cb = tb.close_btn_rect;
         cb.y -= scroll_offset;
-        set_color(cr, state.hovered_close ? cfg.accent_danger : Color{0.10, 0.11, 0.14, 0.88});
-        path_rounded_rect(cr, cb.x, cb.y, cb.w, cb.h, std::min(cfg.corner_radius, 2.0));
-        cairo_fill(cr);
-
-        set_color(cr, state.hovered_close ? cfg.accent_danger : cfg.border);
-        stroke_crisp_rect(cr, cb.x, cb.y, cb.w, cb.h, std::min(cfg.corner_radius, 2.0), 1.0);
-
-        // Crisp 1.4px X glyph
-        set_color(cr, cfg.text_primary);
-        cairo_set_line_width(cr, std::max(1.2, 1.3 * s));
-        double m = cb.w * 0.30;
-        cairo_move_to(cr, cb.x + m, cb.y + m);
-        cairo_line_to(cr, cb.x + cb.w - m, cb.y + cb.h - m);
-        cairo_move_to(cr, cb.x + cb.w - m, cb.y + m);
-        cairo_line_to(cr, cb.x + m, cb.y + cb.h - m);
-        cairo_stroke(cr);
+        draw_close_button(cr, cfg, cb, s, state.hovered_close, 1.0);
     }
 
     if (is_drop_target) {
-        set_color(cr, cfg.accent_hover, 0.24);
-        if (state.drop_edge == DropEdge::Left) {
-            cairo_rectangle(cr, r.x, r.y, r.w * 0.45, r.h);
-        } else if (state.drop_edge == DropEdge::Right) {
-            cairo_rectangle(cr, r.x + r.w * 0.55, r.y, r.w * 0.45, r.h);
-        } else if (state.drop_edge == DropEdge::Top) {
-            cairo_rectangle(cr, r.x, r.y, r.w, r.h * 0.38);
-        } else if (state.drop_edge == DropEdge::Bottom) {
-            cairo_rectangle(cr, r.x, r.y + r.h * 0.62, r.w, r.h * 0.38);
-        }
-        cairo_fill(cr);
+        draw_drop_edge_tint(cr, cfg, r, state.drop_edge);
     } else if (is_drop_grid_ws) {
         set_color(cr, cfg.accent_hover, 0.12);
         cairo_paint(cr);
@@ -418,20 +498,242 @@ void draw_tile(cairo_t* cr,
     set_color(cr, border_col, alpha);
     stroke_crisp_rect(cr, r.x, r.y, r.w, r.h, cfg.corner_radius, border_lw);
 
-    // Glowing directional insertion bar on the target side
     if (is_drop_target) {
-        double bw = std::max(3.0, 3.5 * s);
-        set_color(cr, cfg.accent_hover);
-        if (state.drop_edge == DropEdge::Left) {
-            path_rounded_rect(cr, r.x - bw * 0.5, r.y + 3.0 * s, bw, r.h - 6.0 * s, bw * 0.5);
-        } else if (state.drop_edge == DropEdge::Right) {
-            path_rounded_rect(cr, r.x + r.w - bw * 0.5, r.y + 3.0 * s, bw, r.h - 6.0 * s, bw * 0.5);
-        } else if (state.drop_edge == DropEdge::Top) {
-            path_rounded_rect(cr, r.x + 3.0 * s, r.y - bw * 0.5, r.w - 6.0 * s, bw, bw * 0.5);
-        } else if (state.drop_edge == DropEdge::Bottom) {
-            path_rounded_rect(cr, r.x + 3.0 * s, r.y + r.h - bw * 0.5, r.w - 6.0 * s, bw, bw * 0.5);
+        draw_drop_edge_bar(cr, cfg, r, state.drop_edge, s);
+    }
+}
+
+void draw_container_group(cairo_t* cr,
+                          const Config& cfg,
+                          const ContainerGroupBox& grp,
+                          const LayoutResult& layout,
+                          const RenderState& state,
+                          WindowCaptureCache& cache,
+                          double scroll_offset) {
+    const TileBox* disp = resolve_group_displayed_tab(grp, state);
+    if (!disp) return;
+
+    double s = layout.ui_scale;
+    Rect bounds = grp.bounds;
+    bounds.y -= scroll_offset;
+    if (bounds.y + bounds.h < layout.viewport_rect.y - 4.0 ||
+        bounds.y > layout.viewport_rect.y + layout.viewport_rect.h + 4.0) {
+        return;
+    }
+
+    Rect tab_bar = grp.tab_bar_rect;
+    tab_bar.y -= scroll_offset;
+    Rect prev = grp.preview_rect;
+    prev.y -= scroll_offset;
+
+    const WindowInfo& dw = disp->win;
+    bool match_disp = matches_filter(dw, state.filter_query);
+    bool any_match = false;
+    bool any_focused = false;
+    bool any_urgent = false;
+    bool any_selected = false;
+    for (const auto& tb : grp.tab_tiles) {
+        if (matches_filter(tb.win, state.filter_query)) any_match = true;
+        if (tb.win.focused) any_focused = true;
+        if (tb.win.urgent) any_urgent = true;
+        if (tb.win.con_id == state.selected_con_id) any_selected = true;
+    }
+
+    double group_alpha = any_match ? 1.0 : 0.22;
+    double prev_alpha = match_disp ? 1.0 : 0.22;
+    if (state.dragging && state.drag_win.con_id == dw.con_id) {
+        prev_alpha *= 0.35;
+    }
+
+    bool is_hovered_group = (!state.dragging && state.hovered_group_id == grp.group_id);
+    bool is_drop_group = (state.dragging && state.drop_kind == DropKind::MoveWorkspace &&
+                          !state.drop_reorder_tab &&
+                          state.drop_group_id == grp.group_id &&
+                          state.drop_edge != DropEdge::Unset);
+
+    cairo_save(cr);
+    path_rounded_rect(cr, bounds.x, bounds.y, bounds.w, bounds.h, cfg.corner_radius);
+    cairo_clip(cr);
+
+    // 1. Tab / Stack header bar
+    set_color(cr, Color{0.06, 0.07, 0.09, 0.96}, group_alpha);
+    cairo_rectangle(cr, tab_bar.x, tab_bar.y, tab_bar.w, tab_bar.h);
+    cairo_fill(cr);
+
+    bool stacked = (grp.kind == ContainerKind::Stacked);
+    for (size_t i = 0; i < grp.tab_tiles.size(); ++i) {
+        const auto& tb = grp.tab_tiles[i];
+        Rect tr = tb.rect;
+        tr.y -= scroll_offset;
+
+        bool tmatch = matches_filter(tb.win, state.filter_query);
+        double ta = tmatch ? 1.0 : 0.25;
+        if (state.dragging && state.drag_win.con_id == tb.win.con_id) {
+            ta *= 0.35;
         }
+        bool is_disp = (tb.win.con_id == dw.con_id);
+        bool is_tab_hover = (!state.dragging && state.hovered_tab_con_id == tb.win.con_id);
+        bool is_tab_sel = (state.selected_con_id == tb.win.con_id);
+
+        if (is_disp) {
+            set_color(cr, tb.win.focused ? cfg.badge_active_bg : cfg.card_bg_focused, ta);
+            cairo_rectangle(cr, tr.x, tr.y, tr.w, tr.h);
+            cairo_fill(cr);
+        } else if (is_tab_hover || is_tab_sel) {
+            set_color(cr, Color{0.17, 0.20, 0.25, 0.92}, ta);
+            cairo_rectangle(cr, tr.x, tr.y, tr.w, tr.h);
+            cairo_fill(cr);
+        }
+
+        // Top accent bar on the currently displayed tab (or focused/urgent)
+        if (is_disp || tb.win.urgent) {
+            Color stripe = tb.win.urgent ? cfg.accent_urgent
+                                         : (tb.win.focused ? cfg.border_focused : cfg.accent_hover);
+            set_color(cr, stripe, ta);
+            if (stacked) {
+                cairo_rectangle(cr, tr.x, tr.y, std::max(2.0, 2.5 * s), tr.h);
+            } else {
+                cairo_rectangle(cr, tr.x, tr.y, tr.w, std::max(2.0, 2.0 * s));
+            }
+            cairo_fill(cr);
+        } else if (tb.win.group_active) {
+            // Subtle muted underline on i3's active tab while hover-peeking another tab
+            set_color(cr, cfg.border_focused, 0.65 * ta);
+            cairo_rectangle(cr, tr.x + 4.0 * s, tr.y + tr.h - 2.0, std::max(4.0, tr.w - 8.0 * s), 1.5);
+            cairo_fill(cr);
+        }
+
+        // Divider between tabs/rows
+        if (i + 1 < grp.tab_tiles.size()) {
+            set_color(cr, cfg.border, 0.65 * group_alpha);
+            cairo_set_line_width(cr, 1.0);
+            if (stacked) {
+                double ly = std::floor(tr.y + tr.h) + 0.5;
+                cairo_move_to(cr, tr.x, ly);
+                cairo_line_to(cr, tr.x + tr.w, ly);
+            } else {
+                double lx = std::floor(tr.x + tr.w) + 0.5;
+                cairo_move_to(cr, lx, tr.y + 2.0 * s);
+                cairo_line_to(cr, lx, tr.y + tr.h - 2.0 * s);
+            }
+            cairo_stroke(cr);
+        }
+
+        // App icon + concise title inside tab pill
+        double cx = tr.x + 6.0 * s;
+        double right_pad = 5.0 * s;
+        if (is_tab_hover && tb.close_btn_rect.w > 0.0) {
+            right_pad += tb.close_btn_rect.w + 4.0 * s;
+        }
+        if (cairo_surface_t* ticon = cache.get_icon(tb.win.xid, tb.win.wm_class, tb.win.wm_instance)) {
+            if (tr.w > 36.0 * s) {
+                int iw = cairo_image_surface_get_width(ticon);
+                int ih = cairo_image_surface_get_height(ticon);
+                double target = 12.0 * s;
+                if (iw > 0 && ih > 0) {
+                    double sc = target / std::max(iw, ih);
+                    cairo_save(cr);
+                    cairo_translate(cr, cx, tr.y + (tr.h - ih * sc) * 0.5);
+                    cairo_scale(cr, sc, sc);
+                    cairo_set_source_surface(cr, ticon, 0.0, 0.0);
+                    cairo_paint_with_alpha(cr, ta);
+                    cairo_restore(cr);
+                    cx += target + 4.0 * s;
+                }
+            }
+        }
+        double tw = tr.x + tr.w - right_pad - cx;
+        if (tw > 8.0) {
+            Color tc = (is_disp || is_tab_hover) ? cfg.text_primary : cfg.text_secondary;
+            draw_text(cr, tb.win.title, cfg.font_family, 10.5 * s, is_disp,
+                      tc, cx, tr.y, tw, tr.h, AlignH::Left, ta);
+        }
+
+        if (is_tab_hover && tb.close_btn_rect.w > 0.0) {
+            Rect tcb = tb.close_btn_rect;
+            tcb.y -= scroll_offset;
+            draw_close_button(cr, cfg, tcb, s * 0.85, state.hovered_close, ta);
+        }
+
+        // Tab-bar reorder insertion bar
+        if (state.dragging && state.drop_reorder_tab &&
+            state.drop_target_con_id == tb.win.con_id &&
+            state.drop_edge != DropEdge::Unset) {
+            draw_drop_edge_bar(cr, cfg, tr, state.drop_edge, s);
+        }
+    }
+
+    // Divider below tab bar
+    set_color(cr, cfg.border, 0.85 * group_alpha);
+    cairo_set_line_width(cr, 1.0);
+    double sep_y = std::floor(prev.y) + 0.5;
+    cairo_move_to(cr, bounds.x, sep_y);
+    cairo_line_to(cr, bounds.x + bounds.w, sep_y);
+    cairo_stroke(cr);
+
+    bool is_drop_into_group = (is_drop_group && state.drop_edge == DropEdge::IntoGroup);
+    if (is_drop_into_group) {
+        // Highlight tab/stack bar + show a trailing `+` tab insertion slot
+        set_color(cr, cfg.accent_hover, 0.22);
+        cairo_rectangle(cr, tab_bar.x, tab_bar.y, tab_bar.w, tab_bar.h);
         cairo_fill(cr);
+
+        double sw = stacked ? std::min(tab_bar.w * 0.35, 30.0 * s) : std::min(tab_bar.w * 0.22, 24.0 * s);
+        double sh = stacked ? std::min(tab_bar.h * 0.45, 16.0 * s) : std::max(10.0, tab_bar.h - 4.0 * s);
+        double sx = stacked ? (tab_bar.x + tab_bar.w - sw - 5.0 * s)
+                            : (tab_bar.x + tab_bar.w - sw - 3.0 * s);
+        double sy = stacked ? (tab_bar.y + tab_bar.h - sh - 2.0 * s)
+                            : (tab_bar.y + (tab_bar.h - sh) * 0.5);
+        set_color(cr, cfg.accent_hover, 0.95);
+        path_rounded_rect(cr, sx, sy, sw, sh, 3.0 * s);
+        cairo_fill(cr);
+        draw_plus_icon(cr, Color{0.05, 0.06, 0.08, 1.0},
+                       sx + sw * 0.5, sy + sh * 0.5, std::min(4.0 * s, sh * 0.32),
+                       std::max(1.5, 1.8 * s));
+    }
+
+    // 2. Main preview area showing the displayed tab
+    draw_tile_surface_and_caption(cr, cfg, dw, prev, s, prev_alpha, false, cache);
+
+    if (is_hovered_group && state.hovered_tab_con_id == 0) {
+        Rect pcb = grp.preview_close_btn_rect;
+        pcb.y -= scroll_offset;
+        draw_close_button(cr, cfg, pcb, s, state.hovered_preview_close, 1.0);
+    }
+
+    if (is_drop_group) {
+        if (is_drop_into_group) {
+            set_color(cr, cfg.accent_hover, 0.10);
+            cairo_rectangle(cr, prev.x, prev.y, prev.w, prev.h);
+            cairo_fill(cr);
+        } else {
+            draw_drop_edge_tint(cr, cfg, bounds, state.drop_edge);
+        }
+    }
+
+    cairo_restore(cr);
+
+    // Outer container border
+    Color bcol = cfg.border;
+    double blw = 1.0;
+    if (is_drop_group) {
+        bcol = cfg.accent_hover;
+        blw = 2.0;
+    } else if (any_urgent) {
+        bcol = cfg.accent_urgent;
+        blw = 2.0;
+    } else if (is_hovered_group) {
+        bcol = cfg.accent_hover;
+        blw = 1.5;
+    } else if (any_focused || any_selected) {
+        bcol = cfg.border_focused;
+        blw = 2.0;
+    }
+    set_color(cr, bcol, group_alpha);
+    stroke_crisp_rect(cr, bounds.x, bounds.y, bounds.w, bounds.h, cfg.corner_radius, blw);
+
+    if (is_drop_group && !is_drop_into_group) {
+        draw_drop_edge_bar(cr, cfg, bounds, state.drop_edge, s);
     }
 }
 
@@ -560,6 +862,34 @@ void draw_context_menu(cairo_t* cr,
 }
 
 }  // namespace
+
+const TileBox* resolve_group_displayed_tab(const ContainerGroupBox& group,
+                                           const RenderState& state) {
+    if (group.tab_tiles.empty()) return nullptr;
+
+    auto it = state.preview_tab_by_group.find(group.group_id);
+    if (it != state.preview_tab_by_group.end()) {
+        for (const auto& tb : group.tab_tiles) {
+            if (tb.win.con_id == it->second) return &tb;
+        }
+    }
+
+    const TileBox* active_tab = nullptr;
+    for (const auto& tb : group.tab_tiles) {
+        if (tb.win.group_active) {
+            active_tab = &tb;
+            break;
+        }
+    }
+    if (!active_tab) active_tab = &group.tab_tiles[0];
+
+    if (!state.filter_query.empty() && !matches_filter(active_tab->win, state.filter_query)) {
+        for (const auto& tb : group.tab_tiles) {
+            if (matches_filter(tb.win, state.filter_query)) return &tb;
+        }
+    }
+    return active_tab;
+}
 
 void build_context_menu(ContextMenuState& menu,
                         const DesktopSnapshot& snap,
@@ -842,7 +1172,7 @@ void render_overview(cairo_t* cr,
             cairo_line_to(cr, card.x + card.w - 1.0, hly);
             cairo_stroke(cr);
 
-            if (wb.tiles.empty()) {
+            if (wb.tiles.empty() && wb.groups.empty()) {
                 Rect cv = wb.canvas_rect;
                 cv.y -= state.scroll_y;
                 double inset = 10.0 * s;
@@ -857,13 +1187,16 @@ void render_overview(cairo_t* cr,
                                     is_drop_ws ? cfg.accent_hover : cfg.text_muted);
                 }
             } else {
+                for (const auto& grp : wb.groups) {
+                    draw_container_group(cr, cfg, grp, layout, state, cache, state.scroll_y);
+                }
                 for (const auto& tb : wb.tiles) {
                     draw_tile(cr, cfg, tb, layout, state, cache, state.scroll_y, false);
                 }
             }
 
             if (is_drop_ws) {
-                if (state.drop_target_con_id == 0) {
+                if (state.drop_target_con_id == 0 && state.drop_group_id == 0) {
                     set_color(cr, cfg.accent_hover, 0.12);
                     path_rounded_rect(cr, card.x, card.y, card.w, card.h, cfg.corner_radius);
                     cairo_fill(cr);
